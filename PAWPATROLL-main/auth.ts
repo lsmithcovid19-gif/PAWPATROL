@@ -1,0 +1,161 @@
+import { DrizzleAdapter } from "@auth/drizzle-adapter";
+import bcrypt from "bcryptjs";
+import { eq } from "drizzle-orm";
+import NextAuth from "next-auth";
+import Credentials from "next-auth/providers/credentials";
+import Google from "next-auth/providers/google";
+import { authConfig } from "./auth.config";
+import { db } from "@/lib/db";
+import {
+  accounts,
+  sessions,
+  users,
+  verificationTokens,
+} from "@/lib/db/schema";
+import type { RolUsuario } from "@/lib/db/schema";
+import { normalizarCorreo, rolParaNuevoUsuario } from "@/lib/auth/admin";
+
+export const { handlers, auth, signIn, signOut } = NextAuth({
+  ...authConfig,
+  adapter: DrizzleAdapter(db, {
+    usersTable: users,
+    accountsTable: accounts,
+    sessionsTable: sessions,
+    verificationTokensTable: verificationTokens,
+  }),
+  providers: [
+    Google({
+      clientId: process.env.GOOGLE_CLIENT_ID,
+      clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+      allowDangerousEmailAccountLinking: true,
+    }),
+    Credentials({
+      name: "correo",
+      credentials: {
+        email: { label: "Correo", type: "email" },
+        password: { label: "Contraseña", type: "password" },
+      },
+      async authorize(credentials) {
+        const email = credentials?.email?.toString().trim().toLowerCase();
+        const password = credentials?.password?.toString();
+
+        if (!email || !password) return null;
+
+        const [usuario] = await db
+          .select()
+          .from(users)
+          .where(eq(users.email, email))
+          .limit(1);
+
+        if (!usuario?.passwordHash) return null;
+
+        const valido = await bcrypt.compare(password, usuario.passwordHash);
+        if (!valido) return null;
+
+        if (!usuario.emailVerified) {
+          return null;
+        }
+
+        return {
+          id: usuario.id,
+          email: usuario.email,
+          name: usuario.name,
+          image: usuario.image,
+          rol: usuario.rol,
+        };
+      },
+    }),
+  ],
+  callbacks: {
+    ...authConfig.callbacks,
+    async signIn({ user, account, profile }) {
+      if (account?.provider === "google" && user.email) {
+        const nombreGoogle =
+          user.name ??
+          (profile as { name?: string } | undefined)?.name ??
+          null;
+        const fotoGoogle =
+          user.image ??
+          (profile as { picture?: string } | undefined)?.picture ??
+          null;
+
+        const correo = normalizarCorreo(user.email);
+
+        await db
+          .update(users)
+          .set({
+            name: nombreGoogle,
+            image: fotoGoogle,
+            emailVerified: new Date(),
+            rol: rolParaNuevoUsuario(correo),
+          })
+          .where(eq(users.email, correo));
+      }
+      return true;
+    },
+    async jwt({ token, user }) {
+      if (user) {
+        token.id = user.id;
+        token.rol = (user as { rol?: RolUsuario }).rol ?? "CIUDADANO";
+        token.name = user.name;
+        token.picture = user.image;
+      }
+
+      if (token.email) {
+        const [usuario] = await db
+          .select({
+            id: users.id,
+            rol: users.rol,
+            name: users.name,
+            image: users.image,
+          })
+          .from(users)
+          .where(eq(users.email, token.email))
+          .limit(1);
+
+        if (usuario) {
+          token.id = usuario.id;
+          token.rol = usuario.rol;
+          token.name = usuario.name;
+          token.picture = usuario.image;
+        }
+      }
+
+      return token;
+    },
+    async redirect({ url, baseUrl }) {
+      if (url.startsWith("/iniciar-sesion")) return baseUrl;
+
+      if (url.startsWith("/")) return `${baseUrl}${url}`;
+
+      if (url.startsWith(baseUrl)) {
+        const ruta = new URL(url).pathname;
+        if (ruta === "/iniciar-sesion") return baseUrl;
+        return url;
+      }
+
+      return baseUrl;
+    },
+  },
+  events: {
+    async createUser({ user }) {
+      if (!user.email || !user.id) return;
+
+      const correo = normalizarCorreo(user.email);
+      const rol = rolParaNuevoUsuario(correo);
+
+      await db
+        .update(users)
+        .set({
+          rol,
+          emailVerified: new Date(),
+        })
+        .where(eq(users.id, user.id));
+
+      const { enviarCorreoBienvenida } = await import(
+        "@/lib/email/enviarBienvenida"
+      );
+      await enviarCorreoBienvenida(correo, user.name ?? "Usuario", rol);
+    },
+  },
+});
